@@ -159,27 +159,29 @@ function sdkInstallNodeModules(): string | null {
  * launcher from the SDK's own install keeps the two together, and returning null
  * when it is missing leaves the previous resolution untouched.
  */
+function sdkInstallBinaryCandidates(nodeModules: string): string[] {
+	// npm local, pnpm, bun and mise/aube installs expose `.bin/pi`.
+	const suffixes = process.platform === "win32" ? [".cmd", ".exe", ""] : [""];
+	const candidates = suffixes.map((suffix) => path.join(nodeModules, ".bin", "pi" + suffix));
+	// POSIX global npm (`<prefix>/lib/node_modules`) and Homebrew Cellar
+	// (`<cellar>/<ver>/libexec/lib/node_modules`) link `pi` under `bin/` instead of `.bin/`.
+	if (process.platform !== "win32" && path.basename(nodeModules) === "node_modules") {
+		const parent = path.dirname(nodeModules);
+		if (path.basename(parent) === "lib") {
+			const grandparent = path.dirname(parent);
+			if (path.basename(grandparent) === "libexec") {
+				candidates.push(path.resolve(grandparent, "..", "bin", "pi"));
+			}
+			candidates.push(path.resolve(parent, "..", "bin", "pi"));
+		}
+	}
+	return candidates;
+}
+
 function findPiBinaryInSdkInstall(): string | null {
 	const nodeModules = sdkInstallNodeModules();
 	if (!nodeModules) return null;
-	// npm, pnpm, bun and the mise/aube install all expose the CLI this way.
-	const suffixes = process.platform === "win32" ? [".cmd", ".exe", ""] : [""];
-	for (const suffix of suffixes) {
-		const candidate = path.join(nodeModules, ".bin", "pi" + suffix);
-		// The same rule the settings path follows: refuse a value the shell would
-		// reinterpret instead of spawning it as the program name.
-		if (!isSafeBinaryPath(candidate)) continue;
-		try {
-			piBinaryInternals.accessSync(
-				candidate,
-				process.platform === "win32" ? fs.constants.F_OK : fs.constants.X_OK,
-			);
-			return candidate;
-		} catch {
-			continue;
-		}
-	}
-	return null;
+	return firstUsableBinary(sdkInstallBinaryCandidates(nodeModules));
 }
 
 /**

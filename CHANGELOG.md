@@ -2,6 +2,13 @@
 
 All notable changes to the PiLot Studio for VS Code extension will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- Startup SDK discovery (`src/loader.cjs`) now detects Homebrew formula installs (`/opt/homebrew`, `/usr/local`, Linuxbrew `libexec/lib/node_modules`), POSIX global `npm` prefixes (`<prefix>/lib/node_modules`, `~/.npm-global`), `nvm` and `fnm` versioned Node installs, symlinked POSIX `bin/pi` binaries, and Homebrew `exec` wrapper scripts via `pi-agent.binaryPath`, while `src/pi-binary.ts` resolves the matching `bin/pi` launcher for those layouts and non-Windows platforms show `Open Terminal` instead of `Open PowerShell or Command Prompt`.
+- Compatible with PI 1.6.1+ / 1.7.0+: `getPiUISettings()` and `setPiUISetting()` use `SettingsManager.getNotices()` / `setNotice("cacheMisses", ...)` when `getShowCacheMissNotices()` / `setShowCacheMissNotices()` are removed, while preserving backward compatibility with PI 1.4.0–1.6.0.
+
 ## [3.0.1] - 2026-10-26
 
 ### Fixed

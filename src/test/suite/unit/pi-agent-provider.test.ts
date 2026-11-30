@@ -3619,6 +3619,40 @@ suite("PiAgentProvider", () => {
 			assert.deepStrictEqual(result, { showCacheMissNotices: false });
 		});
 
+		test("getPiUISettings reads notices.cacheMisses on PI 1.6.1+ SettingsManager", async () => {
+			const provider = buildProvider();
+			(provider as any).isInitialized = true;
+			(provider as any).settingsManager = {
+				getNotices: () => ({ cacheMisses: true }),
+			} as any;
+			const result = await provider["getPiUISettings"]();
+			assert.deepStrictEqual(result, { showCacheMissNotices: true });
+		});
+
+		test("setPiUISetting uses setNotice('cacheMisses', value) on PI 1.6.1+ SettingsManager", async () => {
+			const provider = buildProvider();
+			(provider as any).isInitialized = true;
+			const noticeCalls: Array<[string, boolean]> = [];
+			const flushCalls: unknown[] = [];
+			(provider as any).settingsManager = {
+				setNotice: (k: string, v: boolean) => noticeCalls.push([k, v]),
+				flush: async () => flushCalls.push(true),
+			} as any;
+			const webviewMessages: any[] = [];
+			(provider as any).notifyWebview = (m: any) => webviewMessages.push(m);
+
+			await provider["setPiUISetting"]("showCacheMissNotices", true);
+
+			assert.deepStrictEqual(noticeCalls, [["cacheMisses", true]]);
+			assert.strictEqual(flushCalls.length, 1);
+			assert.ok(
+				webviewMessages.some(
+					(m: any) =>
+						m.type === "pi-settings-changed" && m.data.showCacheMissNotices === true,
+				),
+			);
+		});
+
 		test("setPiUISetting persists and notifies webview", async () => {
 			const provider = buildProvider();
 			(provider as any).isInitialized = true;
