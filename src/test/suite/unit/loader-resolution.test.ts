@@ -42,7 +42,7 @@ const STUB_EXTENSION = "module.exports = { activate() {}, deactivate() {} };\n";
 // into the "nothing installed" case through the `which pi`/`npm root -g` probes.
 const DRIVER = [
 	'const sandbox = JSON.parse(process.env.PILOT_TEST_ENV || "{}");',
-	'for (const key of ["HOME", "USERPROFILE", "PATH", "PI_HOME", "PI_AGENT_DIR"]) delete process.env[key];',
+	'for (const key of ["HOME", "USERPROFILE", "PATH", "PI_HOME", "PI_AGENT_DIR", "HOMEBREW_PREFIX", "PILOT_SYSTEM_PREFIXES"]) delete process.env[key];',
 	"Object.assign(process.env, sandbox);",
 	'const Module = require("module");',
 	'require("./loader.cjs");',
@@ -159,7 +159,12 @@ function runLoader(
 	// from reaching a real install the way they would on a developer machine.
 	const emptyBin = path.join(harness, "empty-bin");
 	fs.mkdirSync(emptyBin);
-	const sandbox: Record<string, string> = { HOME: home, PATH: emptyBin, ...options.env };
+	const sandbox: Record<string, string> = {
+		HOME: home,
+		PATH: emptyBin,
+		PILOT_SYSTEM_PREFIXES: "",
+		...options.env,
+	};
 
 	const result = spawnSync(nodeExecutable(), [path.join(harness, "run.cjs")], {
 		cwd: harness,
@@ -287,5 +292,123 @@ suite("loader PI SDK resolution", () => {
 		assert.strictEqual(run.sdkRoot, null, run.output);
 		assert.match(run.output, /PI SDK not found/);
 		assert.doesNotMatch(run.output, /Using global PI SDK from/);
+	});
+
+	test("discovers Homebrew formula layout without PATH or binaryPath", () => {
+		if (process.platform === "win32") return;
+		const home = scratchDir("pilot-home-");
+		const brewPrefix = scratchDir("pilot-brew-");
+		const cellarNm = fakePiInstall(
+			path.join(
+				brewPrefix,
+				"Cellar",
+				"pi-coding-agent",
+				"1.7.0",
+				"libexec",
+				"lib",
+				"node_modules",
+			),
+			"1.7.0",
+		);
+		const optDir = path.join(brewPrefix, "opt");
+		fs.mkdirSync(optDir, { recursive: true });
+		fs.symlinkSync(
+			path.join(brewPrefix, "Cellar", "pi-coding-agent", "1.7.0"),
+			path.join(optDir, "pi-coding-agent"),
+		);
+
+		const run = runLoader(home, { env: { PILOT_SYSTEM_PREFIXES: brewPrefix } });
+
+		assert.strictEqual(real(run.sdkRoot), real(cellarNm), run.output);
+		assert.strictEqual(real(run.sdkInstall), real(cellarNm), run.output);
+	});
+
+	test("resolves Homebrew wrapper script via pi-agent.binaryPath", () => {
+		if (process.platform === "win32") return;
+		const home = scratchDir("pilot-home-");
+		const brewPrefix = scratchDir("pilot-brew-");
+		const cellarVer = path.join(brewPrefix, "Cellar", "pi-coding-agent", "1.7.0");
+		const cellarNm = fakePiInstall(
+			path.join(cellarVer, "libexec", "lib", "node_modules"),
+			"1.7.0",
+		);
+		const cliJs = path.join(
+			cellarNm,
+			"@earendil-works",
+			"pi-coding-agent",
+			"dist",
+			"bundle",
+			"cli.js",
+		);
+		fs.mkdirSync(path.dirname(cliJs), { recursive: true });
+		fs.writeFileSync(cliJs, "#!/usr/bin/env node\n");
+
+		const libexecBin = path.join(cellarVer, "libexec", "bin");
+		fs.mkdirSync(libexecBin, { recursive: true });
+		fs.symlinkSync(cliJs, path.join(libexecBin, "pi"));
+
+		const cellarBin = path.join(cellarVer, "bin");
+		fs.mkdirSync(cellarBin, { recursive: true });
+		const wrapper = path.join(cellarBin, "pi");
+		fs.writeFileSync(
+			wrapper,
+			`#!/bin/bash\nPI_SKIP_VERSION_CHECK="1" exec "${path.join(libexecBin, "pi")}"  "$@"\n`,
+		);
+		fs.chmodSync(wrapper, 0o755);
+
+		const brewBin = path.join(brewPrefix, "bin");
+		fs.mkdirSync(brewBin, { recursive: true });
+		const brewPi = path.join(brewBin, "pi");
+		fs.symlinkSync(wrapper, brewPi);
+
+		const run = runLoader(home, { vscodeBinaryPath: brewPi });
+
+		assert.strictEqual(real(run.sdkRoot), real(cellarNm), run.output);
+	});
+
+	test("resolves POSIX symlinked global npm binary via pi-agent.binaryPath", () => {
+		if (process.platform === "win32") return;
+		const home = scratchDir("pilot-home-");
+		const prefix = scratchDir("pilot-npm-prefix-");
+		const globalNm = fakePiInstall(path.join(prefix, "lib", "node_modules"), "1.7.0");
+		const cliJs = path.join(
+			globalNm,
+			"@earendil-works",
+			"pi-coding-agent",
+			"dist",
+			"bundle",
+			"cli.js",
+		);
+		fs.mkdirSync(path.dirname(cliJs), { recursive: true });
+		fs.writeFileSync(cliJs, "#!/usr/bin/env node\n");
+
+		const binDir = path.join(prefix, "bin");
+		fs.mkdirSync(binDir, { recursive: true });
+		const binPi = path.join(binDir, "pi");
+		fs.symlinkSync(
+			"../lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+			binPi,
+		);
+
+		const run = runLoader(home, { vscodeBinaryPath: binPi });
+
+		assert.strictEqual(real(run.sdkRoot), real(globalNm), run.output);
+	});
+
+	test("discovers nvm global installs and picks the newest PI SDK", () => {
+		const home = scratchDir("pilot-home-");
+		fakePiInstall(
+			path.join(home, ".nvm", "versions", "node", "v22.19.0", "lib", "node_modules"),
+			"1.4.0",
+		);
+		const newest = fakePiInstall(
+			path.join(home, ".nvm", "versions", "node", "v24.0.0", "lib", "node_modules"),
+			"1.7.0",
+		);
+
+		const run = runLoader(home);
+
+		assert.strictEqual(real(run.sdkRoot), real(newest), run.output);
+		assert.strictEqual(real(run.sdkInstall), real(newest), run.output);
 	});
 });

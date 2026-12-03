@@ -125,6 +125,38 @@ export interface LoginInteraction {
 	notify(event: LoginEvent): void;
 }
 
+/**
+ * Runtime shape of SettingsManager across PI 1.4+ and PI 1.6.1+.
+ * PI 1.6.1 replaced `getShowCacheMissNotices()` / `setShowCacheMissNotices()`
+ * with `getNotices()` (`{ cacheMisses, ... }`) / `setNotice("cacheMisses", shown)`.
+ */
+interface CompatNoticesSettingsManager {
+	getNotices?: () => { cacheMisses?: boolean } | undefined;
+	setNotice?: (key: "cacheMisses", shown: boolean) => void;
+	getShowCacheMissNotices?: () => boolean;
+	setShowCacheMissNotices?: (shown: boolean) => void;
+}
+
+function readCacheMissNoticesSetting(settingsManager: SettingsManager): boolean {
+	const compat = settingsManager as unknown as CompatNoticesSettingsManager;
+	if (typeof compat.getNotices === "function") {
+		return Boolean(compat.getNotices()?.cacheMisses);
+	}
+	if (typeof compat.getShowCacheMissNotices === "function") {
+		return Boolean(compat.getShowCacheMissNotices());
+	}
+	return false;
+}
+
+function writeCacheMissNoticesSetting(settingsManager: SettingsManager, value: boolean): void {
+	const compat = settingsManager as unknown as CompatNoticesSettingsManager;
+	if (typeof compat.setNotice === "function") {
+		compat.setNotice("cacheMisses", value);
+	} else if (typeof compat.setShowCacheMissNotices === "function") {
+		compat.setShowCacheMissNotices(value);
+	}
+}
+
 export const piAgentProviderInternals = {
 	createAgentSession,
 	getAgentDir,
@@ -1589,7 +1621,7 @@ window.__MEDIA_KOFI__ = "${mediaKofiUri}";
 			return { showCacheMissNotices: false };
 		}
 		return {
-			showCacheMissNotices: this.settingsManager.getShowCacheMissNotices(),
+			showCacheMissNotices: readCacheMissNoticesSetting(this.settingsManager),
 		};
 	}
 
@@ -1605,7 +1637,7 @@ window.__MEDIA_KOFI__ = "${mediaKofiUri}";
 			throw new Error("Settings manager not initialized");
 		}
 		if (key === "showCacheMissNotices") {
-			this.settingsManager.setShowCacheMissNotices(value);
+			writeCacheMissNoticesSetting(this.settingsManager, value);
 		}
 		await this.settingsManager.flush();
 		this.notifyWebview({

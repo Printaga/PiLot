@@ -287,6 +287,40 @@ suite("pi-binary: findPiBinary", () => {
 		});
 	});
 
+	test("prefers <prefix>/bin/pi for POSIX lib/node_modules SDK installs", () => {
+		if (process.platform === "win32") return;
+		withTmpDir("pilot-sdk-posix-lib-", (tmpDir) => {
+			const nodeModules = path.join(tmpDir, "lib", "node_modules");
+			const binDir = path.join(tmpDir, "bin");
+			fs.mkdirSync(nodeModules, { recursive: true });
+			fs.mkdirSync(binDir, { recursive: true });
+			const launcher = path.join(binDir, "pi");
+			fs.writeFileSync(launcher, "#!/bin/sh\nexit 0\n");
+			fs.chmodSync(launcher, 0o755);
+
+			withSdkInstall(nodeModules, () => {
+				assert.strictEqual(findPiBinary(), launcher);
+			});
+		});
+	});
+
+	test("prefers <cellar>/bin/pi for Homebrew libexec/lib/node_modules SDK installs", () => {
+		if (process.platform === "win32") return;
+		withTmpDir("pilot-sdk-brew-cellar-", (tmpDir) => {
+			const nodeModules = path.join(tmpDir, "libexec", "lib", "node_modules");
+			const binDir = path.join(tmpDir, "bin");
+			fs.mkdirSync(nodeModules, { recursive: true });
+			fs.mkdirSync(binDir, { recursive: true });
+			const launcher = path.join(binDir, "pi");
+			fs.writeFileSync(launcher, "#!/bin/sh\nexit 0\n");
+			fs.chmodSync(launcher, 0o755);
+
+			withSdkInstall(nodeModules, () => {
+				assert.strictEqual(findPiBinary(), launcher);
+			});
+		});
+	});
+
 	test("falls back to the platform candidates when that install ships no launcher", () => {
 		withTmpDir("pilot-sdk-install-empty-", (tmpDir) => {
 			withSdkInstall(tmpDir, () => {

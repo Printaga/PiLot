@@ -320,6 +320,77 @@ function newestResolvable(paths, attemptedPaths) {
 	return best.path;
 }
 
+function collectHomeNodeManagerPaths(homeDir, possiblePaths) {
+	// Custom npm global prefix (~/.npm-global)
+	possiblePaths.push(
+		process.platform === "win32"
+			? path.join(homeDir, ".npm-global", "node_modules")
+			: path.join(homeDir, ".npm-global", "lib", "node_modules"),
+	);
+
+	// nvm: ~/.nvm/versions/node/<version>/lib/node_modules
+	const nvmBase = path.join(homeDir, ".nvm", "versions", "node");
+	for (const version of listChildDirNames(nvmBase)) {
+		possiblePaths.push(path.join(nvmBase, version, "lib", "node_modules"));
+	}
+
+	// fnm: ~/.local/share/fnm/node-versions/<version>/installation/[lib/]node_modules
+	const fnmBase = path.join(homeDir, ".local", "share", "fnm", "node-versions");
+	const fnmSuffix =
+		process.platform === "win32" ? "node_modules" : path.join("lib", "node_modules");
+	for (const version of listChildDirNames(fnmBase)) {
+		possiblePaths.push(path.join(fnmBase, version, "installation", fnmSuffix));
+	}
+}
+
+function listChildDirNames(dirPath, max = 30) {
+	try {
+		return fs
+			.readdirSync(dirPath, { withFileTypes: true })
+			.filter((entry) => entry.isDirectory())
+			.map((entry) => entry.name)
+			.slice(0, max);
+	} catch (_e) {
+		return [];
+	}
+}
+
+/**
+ * POSIX system prefixes where Homebrew and global npm install packages
+ * (`/opt/homebrew`, `/usr/local`, `/home/linuxbrew/.linuxbrew`).
+ * Overridable via `PILOT_SYSTEM_PREFIXES` (`path.delimiter`-separated; empty
+ * string disables) so hermetic tests never leak host `/opt/homebrew` installs.
+ */
+function getPosixSystemPrefixes() {
+	if (process.env.PILOT_SYSTEM_PREFIXES !== undefined) {
+		return process.env.PILOT_SYSTEM_PREFIXES.split(path.delimiter).filter((p) =>
+			path.isAbsolute(p),
+		);
+	}
+	if (process.platform === "win32") return [];
+	const prefixes = [];
+	if (process.env.HOMEBREW_PREFIX && path.isAbsolute(process.env.HOMEBREW_PREFIX)) {
+		prefixes.push(process.env.HOMEBREW_PREFIX);
+	}
+	for (const candidate of ["/opt/homebrew", "/usr/local", "/home/linuxbrew/.linuxbrew"]) {
+		if (!prefixes.includes(candidate)) {
+			prefixes.push(candidate);
+		}
+	}
+	return prefixes;
+}
+
+function collectSystemPrefixPaths(possiblePaths) {
+	for (const prefix of getPosixSystemPrefixes()) {
+		// Homebrew formula layout: <prefix>/opt/pi-coding-agent/libexec/lib/node_modules
+		possiblePaths.push(
+			path.join(prefix, "opt", "pi-coding-agent", "libexec", "lib", "node_modules"),
+		);
+		// POSIX global npm layout: <prefix>/lib/node_modules
+		possiblePaths.push(path.join(prefix, "lib", "node_modules"));
+	}
+}
+
 /**
  * Find the global PI installation directory
  * Checks multiple possible locations across different platforms and installation methods
@@ -335,6 +406,8 @@ function findGlobalPiInstallation() {
 			path.join(homeDir, ".pi", "agent", "npm", "node_modules"), // Linux/macOS default
 			path.join(homeDir, ".pi", "node_modules"), // Alternative location
 		);
+
+		collectHomeNodeManagerPaths(homeDir, possiblePaths);
 
 		// pnpm global installations - check multiple versions
 		collectPnpmGlobalNodeModules(
@@ -425,6 +498,8 @@ function findGlobalPiInstallation() {
 			}
 		}
 	}
+
+	collectSystemPrefixPaths(possiblePaths);
 
 	const attemptedPaths = [];
 	// Explicit locations first, then the newest discovered install.
@@ -564,97 +639,122 @@ function findPiSdkFromSetting() {
 	}
 }
 
+function hasPiSdkPackage(nodeModulesPath) {
+	return Boolean(
+		nodeModulesPath &&
+		fs.existsSync(path.join(nodeModulesPath, "@earendil-works", "pi-coding-agent")),
+	);
+}
+
+function tryRealpath(targetPath) {
+	try {
+		return fs.realpathSync(targetPath);
+	} catch (_e) {
+		return null;
+	}
+}
+
+function sdkFromCliTarget(targetPath) {
+	for (const candidate of [targetPath, tryRealpath(targetPath)]) {
+		if (!candidate) continue;
+		const sdkNodeModules = extractNodeModulesPath(candidate);
+		if (hasPiSdkPackage(sdkNodeModules)) {
+			return sdkNodeModules;
+		}
+	}
+	return null;
+}
+
+function sdkFromScriptContent(piPath, content) {
+	// Check for pnpm cmd-shim-target comment (Unix pnpm)
+	const cmdShimMatch = content.match(/# cmd-shim-target=(.+)/);
+	if (cmdShimMatch) {
+		const found = sdkFromCliTarget(cmdShimMatch[1].trim());
+		if (found) return found;
+	}
+
+	const realPiDir = path.dirname(tryRealpath(piPath) || piPath);
+
+	// Check for aube-bin-shim target comment (mise, bun-managed installs)
+	// Format: # aube-bin-shim v2 target=../.mise/@earendil-works+pi-coding-agent@0.85.1/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js
+	const aubeMatch = content.match(/#\s*aube-bin-shim\s+v\d+\s+target=(.+)/);
+	if (aubeMatch) {
+		const found = sdkFromCliTarget(path.resolve(realPiDir, aubeMatch[1].trim()));
+		if (found) return found;
+	}
+
+	// Check pnpm exec line
+	const pnpmExecMatch = content.match(/node_modules[^'"]*pi-coding-agent[^'"]*cli\.js/);
+	if (pnpmExecMatch) {
+		const fullMatch = pnpmExecMatch[0];
+		const resolvedPath = path.isAbsolute(fullMatch)
+			? fullMatch
+			: path.resolve(path.dirname(piPath), fullMatch);
+		const found = sdkFromCliTarget(resolvedPath);
+		if (found) return found;
+	}
+
+	// Check POSIX wrapper exec target (e.g. Homebrew bin/pi -> exec ".../libexec/bin/pi" "$@")
+	const execMatch = content.match(/\bexec\s+(?:"([^"]+)"|'([^']+)')/);
+	if (execMatch) {
+		const rawTarget = (execMatch[1] || execMatch[2] || "").trim();
+		if (rawTarget) {
+			const resolved = path.isAbsolute(rawTarget)
+				? rawTarget
+				: path.resolve(realPiDir, rawTarget);
+			const found = sdkFromCliTarget(resolved);
+			if (found) return found;
+		}
+	}
+
+	return null;
+}
+
+function sdkFromPrefixDirs(piPath) {
+	for (const binary of [piPath, tryRealpath(piPath)]) {
+		if (!binary) continue;
+		const binDir = path.dirname(binary);
+		const parentDir = path.dirname(binDir);
+		const candidates = [
+			path.join(binDir, "node_modules"),
+			path.join(parentDir, "node_modules"),
+			path.join(parentDir, "lib", "node_modules"),
+			path.join(parentDir, "libexec", "lib", "node_modules"),
+			path.join(parentDir, "opt", "pi-coding-agent", "libexec", "lib", "node_modules"),
+		];
+		for (const candidate of candidates) {
+			if (hasPiSdkPackage(candidate)) {
+				return candidate;
+			}
+		}
+	}
+	return null;
+}
+
 /**
  * Derive the PI SDK node_modules path from a binary path.
  * Shared by findPiSdkFromCommand and findPiSdkFromSetting.
  */
 function deriveSdkPathFromBinary(piPath) {
-	// Try to parse as a text script (shim, .cmd, .js wrapper)
+	// Direct JS entrypoints and symlinked POSIX npm/Homebrew CLIs (`<prefix>/bin/pi -> ../lib/node_modules/.../cli.js`)
+	const direct = sdkFromCliTarget(piPath);
+	if (direct) return direct;
+
+	// Try to parse as a text script (shim, .cmd, Homebrew/POSIX wrapper)
 	try {
 		const content = fs.readFileSync(piPath, "utf8");
-
-		// Check for pnpm cmd-shim-target comment (Unix pnpm)
-		const cmdShimMatch = content.match(/# cmd-shim-target=(.+)/);
-		if (cmdShimMatch) {
-			let targetPath = cmdShimMatch[1].trim();
-			const sdkNodeModules = extractNodeModulesPath(targetPath);
-			if (
-				sdkNodeModules &&
-				fs.existsSync(path.join(sdkNodeModules, "@earendil-works", "pi-coding-agent"))
-			) {
-				return sdkNodeModules;
-			}
-		}
-
-		// Check for aube-bin-shim target comment (mise, bun-managed installs)
-		// Format: # aube-bin-shim v2 target=../.mise/@earendil-works+pi-coding-agent@0.85.1/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js
-		const aubeMatch = content.match(/#\s*aube-bin-shim\s+v\d+\s+target=(.+)/);
-		if (aubeMatch) {
-			const targetPath = aubeMatch[1].trim();
-			// Resolve relative to the shim file's real directory (follows symlinks
-			// so "latest" style symlinks resolve to the real version path)
-			const realPiPath = fs.realpathSync(piPath);
-			const resolvedTarget = path.resolve(path.dirname(realPiPath), targetPath);
-			const sdkNodeModules = extractNodeModulesPath(resolvedTarget);
-			if (
-				sdkNodeModules &&
-				fs.existsSync(path.join(sdkNodeModules, "@earendil-works", "pi-coding-agent"))
-			) {
-				return sdkNodeModules;
-			}
-		}
-
-		// Check pnpm exec line
-		const pnpmExecMatch = content.match(/node_modules[^'"]*pi-coding-agent[^'"]*cli\.js/);
-		if (pnpmExecMatch) {
-			const fullMatch = pnpmExecMatch[0];
-			// Resolve relative path fragments relative to the binary's directory
-			const resolvedPath = path.isAbsolute(fullMatch)
-				? fullMatch
-				: path.resolve(path.dirname(piPath), fullMatch);
-			const sdkNodeModules = extractNodeModulesPath(resolvedPath);
-			if (
-				sdkNodeModules &&
-				fs.existsSync(path.join(sdkNodeModules, "@earendil-works", "pi-coding-agent"))
-			) {
-				return sdkNodeModules;
-			}
-		}
-
-		// Derive node_modules path from the CLI location (for direct JS files)
-		// cli.js is at: .../node_modules/@earendil-works/pi-coding-agent/dist/cli.js
-		const normalizedPiPath = piPath.replace(/\\/g, "/");
-		const distIndex = normalizedPiPath.indexOf("/dist/");
-		if (distIndex > 0) {
-			const nodeModulesPath = piPath.substring(0, distIndex);
-			if (fs.existsSync(path.join(nodeModulesPath, "@earendil-works", "pi-coding-agent"))) {
-				return nodeModulesPath;
-			}
-		}
+		const fromScript = sdkFromScriptContent(piPath, content);
+		if (fromScript) return fromScript;
 	} catch (_e) {
 		// Binary is not a text file (e.g. native .exe) — fall through to directory checks
 	}
 
-	// For .exe/.cmd binaries on Windows, try to find sibling node_modules
+	// Sibling / prefix node_modules directories (Windows .exe/.cmd, POSIX <prefix>/lib/node_modules, Homebrew Cellar)
 	try {
-		const binDir = path.dirname(piPath);
-		const parentDir = path.dirname(binDir);
-		for (const candidate of [binDir, parentDir]) {
-			const sdkPath = path.join(
-				candidate,
-				"node_modules",
-				"@earendil-works",
-				"pi-coding-agent",
-			);
-			if (fs.existsSync(sdkPath)) {
-				return path.join(candidate, "node_modules");
-			}
-		}
+		return sdkFromPrefixDirs(piPath);
 	} catch (_e) {
-		// Directory access failed
+		return null;
 	}
-
-	return null;
 }
 
 /**
@@ -929,12 +1029,11 @@ function load() {
 				const platform = process.platform;
 				const isWindows = platform === "win32";
 
+				const shellPrompt = isWindows
+					? "1. Open PowerShell or Command Prompt\n"
+					: "1. Open Terminal\n";
 				const installInstructions =
-					"1. Open PowerShell or Command Prompt\n" +
-					"2. Run: " +
-					PI_SDK_INSTALL_COMMAND +
-					"\n" +
-					"3. Restart VS Code";
+					shellPrompt + "2. Run: " + PI_SDK_INSTALL_COMMAND + "\n" + "3. Restart VS Code";
 
 				const message =
 					"PiLot Studio requires PI CLI to be installed.\n\n" +
@@ -969,6 +1068,9 @@ function load() {
 				if (isWindows) {
 					console.error("  - %APPDATA%/pi/agent/npm/node_modules");
 					console.error("  - %LOCALAPPDATA%/pi/agent/npm/node_modules");
+				} else {
+					console.error("  - /opt/homebrew, /usr/local, and Linuxbrew (Homebrew & npm)");
+					console.error("  - ~/.nvm, ~/.local/share/fnm, and ~/.npm-global");
 				}
 				console.error("  - ~/.local/share/pnpm/global/[version]/node_modules (pnpm)");
 				console.error("  - ~/.bun/install/global/node_modules (bun)");
